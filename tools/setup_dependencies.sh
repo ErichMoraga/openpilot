@@ -23,7 +23,7 @@ function install_linux_deps() {
   SUDO=()
 
   if [[ ! $(id -u) -eq 0 ]]; then
-    if [[ -z $(which sudo) ]]; then
+    if ! command -v sudo > /dev/null 2>&1; then
       echo "Please install sudo or run as root"
       exit 1
     fi
@@ -47,7 +47,17 @@ function install_linux_deps() {
   # then use that to install all the dependencies
   # specified in pyproject.toml.
   # ------------------------------------------------
-  if [[ "$missing_linux_deps" -eq 0 ]]; then
+  if [[ -f /etc/fedora-release ]]; then
+    # Fedora's minimal images lack the X11 and OpenGL runtime used by desktop tools.
+    # Accept either Fedora curl package if it already provides the executable.
+    local fedora_packages=(ca-certificates gcc gcc-c++ make /usr/bin/curl libcurl-devel glibc-langpack-en git
+                           libX11 libXext libglvnd-glx mesa-dri-drivers xclip wl-clipboard)
+    if rpm -q --whatprovides "${fedora_packages[@]}" > /dev/null 2>&1; then
+      echo "[ ] system packages already installed t=$SECONDS"
+    else
+      "${SUDO[@]}" dnf install -y "${fedora_packages[@]}"
+    fi
+  elif [[ "$missing_linux_deps" -eq 0 ]]; then
     # the native package managers are slow, so skip if we can
     echo "[ ] system packages already installed t=$SECONDS"
   elif command -v apt-get > /dev/null 2>&1; then

@@ -21,6 +21,8 @@ cd openpilot
 tools/op.sh setup
 ```
 
+On Fedora 45, setup uses `dnf` to install the build prerequisites and desktop libraries. Start with `git` installed so you can clone the repository. The setup script uses `uv` to create the Python 3.12 environment.
+
 **3. Activate a Python shell**
 Activate a shell with the Python dependencies installed:
 ``` bash

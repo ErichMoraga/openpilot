@@ -115,6 +115,10 @@ void MainWindow::drawFileMenu() {
     }
     dropdown::EndMenu();
   }
+  if (dropdown::BeginMenu("Load DBC from ErichMoraga/opendbc")) {
+    if (dropdown::Item("toyota_nodsu_pt_generated.dbc")) loadChestnutZssDBC();
+    dropdown::EndMenu();
+  }
   if (dropdown::Item("Load DBC from Clipboard")) loadFromClipboard();
 
   ImGui::Separator();
@@ -306,6 +310,19 @@ void MainWindow::loadFile(const std::string &fn, SourceSet s, std::function<void
 
 void MainWindow::loadDBCFromOpendbc(const std::string &name) {
   loadFile(std::string(OPENDBC_FILE_PATH) + "/" + name);
+}
+
+void MainWindow::loadChestnutZssDBC() {
+  const auto path = (std::filesystem::path(OPENDBC_FILE_PATH) /
+                     "../../../../opendbc-chestnut-zss/opendbc/dbc/toyota_nodsu_pt_generated.dbc").lexically_normal();
+  std::error_code ec;
+  if (!std::filesystem::is_regular_file(path, ec)) {
+    MessageBox::warning("Combined Toyota DBC missing",
+                        "Generate the DBC in the sibling opendbc-chestnut-zss checkout.",
+                        path.string());
+    return;
+  }
+  loadFile(path.string());
 }
 
 void MainWindow::loadFromClipboard(SourceSet s, bool close_all) {

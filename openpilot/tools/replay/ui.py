@@ -29,14 +29,14 @@ os.environ['BASEDIR'] = BASEDIR
 ANGLE_SCALE = 5.0
 
 
-def ui_thread():
+def ui_thread(double_horizontal=False):
   # Get monitor info before creating window
   rl.init_window(1, 1, "")
   max_height = rl.get_monitor_height(0)
   rl.close_window()
 
-  hor_mode = os.getenv("HORIZONTAL") is not None
-  hor_mode = True if max_height < 960 + 300 else hor_mode
+  hor_mode = double_horizontal or os.getenv("HORIZONTAL") is not None or max_height < 960 + 300
+  scale = 2 if double_horizontal else 1
 
   if hor_mode:
     size = (640 + 384 + 640, 960)
@@ -48,12 +48,12 @@ def ui_thread():
     write_y = 970
 
   rl.set_trace_log_level(rl.TraceLogLevel.LOG_ERROR)
-  rl.init_window(size[0], size[1], "openpilot debug UI")
+  rl.init_window(size[0] * scale, size[1] * scale, "openpilot debug UI")
   rl.set_target_fps(60)
 
   # Load font
   font_path = os.path.join(BASEDIR, "openpilot/selfdrive/assets/fonts/JetBrainsMono-Medium.ttf")
-  font = rl.load_font_ex(font_path, 32, None, 0)
+  font = rl.load_font_ex(font_path, 32 * scale, None, 0)
 
   camera_view = CameraView("camerad", VisionStreamType.VISION_STREAM_NARROW_ROAD)
 
@@ -142,7 +142,7 @@ def ui_thread():
       cam_h = 640.0 * camera_view.frame.height / camera_view.frame.width
     else:
       cam_h = 480.0
-    camera_view.render(rl.Rectangle(0, 0, 640, cam_h))
+    camera_view.render(rl.Rectangle(0, 0, 640 * scale, cam_h * scale))
 
     lid_overlay = lid_overlay_blank.copy()
     top_down = top_down_texture, lid_overlay
@@ -203,24 +203,22 @@ def ui_thread():
     overlay_img[:, :, :3] = img
     overlay_img[:, :, 3] = mask * 255
     rl.update_texture(overlay_texture, overlay_img)
-    rl.draw_texture(overlay_texture, 0, 0, rl.WHITE)  # noqa: TID251
+    rl.draw_texture_ex(overlay_texture, rl.Vector2(0, 0), 0, scale, rl.WHITE)
 
     # display alerts
-    rl.draw_text_ex(font, sm['selfdriveState'].alertText1, rl.Vector2(180, 150), 30, 0, rl.RED)
-    rl.draw_text_ex(font, sm['selfdriveState'].alertText2, rl.Vector2(180, 190), 20, 0, rl.RED)
+    rl.draw_text_ex(font, sm['selfdriveState'].alertText1, rl.Vector2(180 * scale, 150 * scale), 30 * scale, 0, rl.RED)
+    rl.draw_text_ex(font, sm['selfdriveState'].alertText2, rl.Vector2(180 * scale, 190 * scale), 20 * scale, 0, rl.RED)
 
     # draw plots (texture is reused internally)
     plot_texture = draw_plots(plot_arr)
-    if hor_mode:
-      rl.draw_texture(plot_texture, 640 + 384, 0, rl.WHITE)  # noqa: TID251
-    else:
-      rl.draw_texture(plot_texture, 0, 600, rl.WHITE)  # noqa: TID251
+    plot_x, plot_y = (640 + 384, 0) if hor_mode else (0, 600)
+    rl.draw_texture_ex(plot_texture, rl.Vector2(plot_x * scale, plot_y * scale), 0, scale, rl.WHITE)
 
     # Convert lid_overlay to RGBA and update top_down texture
     # lid_overlay is (384, 960), need to transpose to (960, 384) for row-major RGBA buffer
     lid_rgba = palette[lid_overlay.T]
     rl.update_texture(top_down_texture, np.ascontiguousarray(lid_rgba))
-    rl.draw_texture(top_down_texture, 640, 0, rl.WHITE)  # noqa: TID251
+    rl.draw_texture_ex(top_down_texture, rl.Vector2(640 * scale, 0), 0, scale, rl.WHITE)
 
     SPACING = 25
     lines = [
@@ -238,7 +236,8 @@ def ui_thread():
     for i, line in enumerate(lines):
       if line is not None:
         color = rl.Color(line[1][0], line[1][1], line[1][2], 255)
-        rl.draw_text_ex(font, line[0], rl.Vector2(write_x, write_y + i * SPACING), 20, 0, color)
+        pos = rl.Vector2(write_x * scale, (write_y + i * SPACING) * scale)
+        rl.draw_text_ex(font, line[0], pos, 20 * scale, 0, color)
 
     rl.end_drawing()
 
@@ -250,9 +249,11 @@ def ui_thread():
 
 
 def get_arg_parser():
-  return argparse.ArgumentParser(description="Show replay data in a UI.", formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+  parser = argparse.ArgumentParser(description="Show replay data in a UI.", formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+  parser.add_argument("--double-horizontal", action="store_true", help="Use the 3328 × 1920 horizontal layout")
+  return parser
 
 
 if __name__ == "__main__":
-  get_arg_parser().parse_args(sys.argv[1:])
-  ui_thread()
+  args = get_arg_parser().parse_args(sys.argv[1:])
+  ui_thread(args.double_horizontal)

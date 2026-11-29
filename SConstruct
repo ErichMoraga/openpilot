@@ -221,9 +221,11 @@ Export('envCython', 'np_version')
 # ********** nanobind build environment **********
 envNanobind = env.Clone(LIBS=[])
 nanobind_dir = os.path.dirname(nanobind.__file__)
-envNanobind.Append(CPPPATH=[sysconfig.get_paths()['include'], nanobind.include_dir(), os.path.join(nanobind_dir, "ext", "robin_map", "include"),
+python_include = sysconfig.get_path("include")
+# Keep CPPPATH for SCons dependency scanning and use system-header diagnostics for CPython.
+envNanobind.Append(CPPPATH=[python_include, nanobind.include_dir(), os.path.join(nanobind_dir, "ext", "robin_map", "include"),
                             os.path.join(eigen.INCLUDE_DIR, "eigen3")],
-                   CCFLAGS=["-fvisibility=hidden"])
+                   CCFLAGS=["-fvisibility=hidden", "-isystem", python_include])
 envNanobind["CCFLAGS"] = [f for f in envNanobind["CCFLAGS"] if not f.startswith("-Wshadow")]
 envNanobind["NANOBIND_SOURCE"] = os.path.join(nanobind_dir, "src", "nb_combined.cpp")
 if arch == "Darwin":
@@ -258,7 +260,11 @@ common = [_common, 'json11']
 Export('common')
 
 # Build messaging (cereal + msgq + socketmaster + their dependencies)
-SConscript(['msgq_repo/SConscript'])
+# msgq adds Python's include directory with -I. Mark it as a system directory
+# so older CPython feature-test macros do not fail the build on newer glibc.
+msgq_env = env.Clone()
+msgq_env.Append(CCFLAGS=["-isystem", python_include])
+SConscript(['msgq_repo/SConscript'], exports={'env': msgq_env})
 
 SConscript(['openpilot/cereal/SConscript'])
 

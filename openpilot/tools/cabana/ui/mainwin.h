@@ -58,6 +58,7 @@ private:
   void saveFileToClipboard(DBCFile *dbc_file);
   void copyToClipboard(const std::string &text);
   void loadFingerprints();
+  void loadChestnutZssDBC();
   void loadFromClipboard(SourceSet s = SOURCE_ALL, bool close_all = true);
   void updateRecentFiles(const std::string &fn);
   void dbcFileChanged();
