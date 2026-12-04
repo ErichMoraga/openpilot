@@ -829,7 +829,7 @@ void draw_sidebar(AppSession *session, const UiMetrics &ui, UiState *state, bool
       const std::string current_layout = session->layout_path.empty() ? std::string("untitled") : session->layout_path.stem().string();
       for (const std::string &layout_name : layouts) {
         const bool selected = layout_name == current_layout;
-        if (ImGui::Selectable(layout_name.c_str(), selected) && !selected) {
+        if (ImGui::Selectable(layout_name.c_str(), selected)) {
           reload_layout(session, state, layout_name);
         }
         if (selected) {
@@ -1614,6 +1614,7 @@ void draw_pane_windows(AppSession *session, UiState *state) {
 void draw_workspace(AppSession *session, const UiMetrics &ui, UiState *state) {
   state->custom_series.selected = false;
   state->logs.selected = false;
+  state->init_data_selected = false;
   ImGui::SetNextWindowPos(ImVec2(ui.content_x, ui.content_y));
   ImGui::SetNextWindowSize(ImVec2(ui.content_w, ui.content_h));
   ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0.0f, 0.0f));
@@ -1643,7 +1644,8 @@ void draw_workspace(AppSession *session, const UiMetrics &ui, UiState *state) {
       };
       TabActionKind pending_action = TabActionKind::None;
       int pending_tab_index = -1;
-      bool custom_series_tab_open = state->custom_series.open;
+      const bool custom_open_at_start = state->custom_series.open;
+      bool custom_series_tab_open = custom_open_at_start;
       bool suppress_aux_tabs_this_frame = state->request_close_tab && session->layout.tabs.size() == 1;
       for (size_t i = 0; i < session->layout.tabs.size(); ++i) {
         const WorkspaceTab &tab = session->layout.tabs[i];
@@ -1711,6 +1713,11 @@ void draw_workspace(AppSession *session, const UiMetrics &ui, UiState *state) {
           draw_logs_tab(session, state);
           ImGui::EndTabItem();
         }
+        if (ImGui::BeginTabItem("initData##workspace_init_data")) {
+          state->init_data_selected = true;
+          draw_init_data_tab(session, state);
+          ImGui::EndTabItem();
+        }
         if (custom_series_tab_open) {
           ImGuiTabItemFlags custom_flags = ImGuiTabItemFlags_None;
           if (state->custom_series.request_select) {
@@ -1761,6 +1768,11 @@ void draw_workspace(AppSession *session, const UiMetrics &ui, UiState *state) {
       if (!custom_series_tab_open) {
         state->custom_series.open = false;
         state->custom_series.request_select = false;
+      }
+      if (custom_open_at_start && !state->custom_series.open) {
+        // Editor hid the DockSpace while open (render.cc); rebuild dock tree on close.
+        request_tab_selection(state, state->active_tab_index);
+        mark_tab_dock_dirty(state, state->active_tab_index);
       }
 
       if (rename_tab_rect.has_value()) {
@@ -1815,6 +1827,7 @@ int run(const Options &options) {
     .route_name = options.route_name,
     .data_dir = options.data_dir,
     .dbc_override = {},
+    .migrate = options.migrate,
     .stream_source = StreamSourceConfig{.kind = is_local_stream_address(options.stream_address)
                                                  ? StreamSourceKind::CerealLocal
                                                  : StreamSourceKind::CerealRemote,

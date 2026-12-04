@@ -51,6 +51,7 @@ class DRIVER_MONITOR_SETTINGS:
     self._SG_THRESHOLD = 0.9
     self._BLINK_THRESHOLD = 0.865
     self._PHONE_THRESH = 0.5
+    self._SLEEP_THRESH = 0.5
     self._POSE_PITCH_THRESHOLD = 0.3133
     self._POSE_PITCH_THRESHOLD_SLACK = 0.3237
     self._POSE_PITCH_THRESHOLD_STRICT = self._POSE_PITCH_THRESHOLD
@@ -87,6 +88,13 @@ class DRIVER_MONITOR_SETTINGS:
     self._WHEELPOS_DATA_VAR = 3*5.5e-5
     self._WHEELPOS_MAX_COUNT = -1
 
+    self._ALWAYS_ON_SLEEP_MAX_WARNINGS = 3
+    self._ALWAYS_ON_SLEEP_MIN_TIME = 10.
+    self._ALWAYS_ON_SLEEP_ALERT_COOLDOWN = 60.
+    self._ALWAYS_ON_SLEEP_POSE_WINDOW = 5.
+    self._ALWAYS_ON_SLEEP_PHONE_THRESH = 0.1
+    self._ALWAYS_ON_SLEEP_POSE_RANGE = radians(15.)
+
 class DriverPose:
   def __init__(self, settings):
     pitch_filter_raw_priors = (settings._PITCH_NATURAL_OFFSET, settings._PITCH_NATURAL_VAR, 2)
@@ -105,6 +113,34 @@ class DriverBlink:
   def __init__(self):
     self.left = 0.
     self.right = 0.
+
+class AlwaysOnSleepFilter:
+  def __init__(self, settings):
+    self.settings = settings
+    self.window_size = int(settings._ALWAYS_ON_SLEEP_POSE_WINDOW / DT_DMON) + 1
+    self.pose_samples = np.empty((self.window_size, 3))
+    self.warning_cooldown = 0
+    self.warning_count = 0
+    self.reset()
+
+  def reset(self):
+    self.frames = 0
+    self.warning = False
+
+  def update(self, driver_data):
+    self.pose_samples[self.frames % self.window_size] = driver_data.faceOrientation
+    self.frames += 1
+    if driver_data.sleepProb <= self.settings._SLEEP_THRESH or driver_data.phoneProb > self.settings._ALWAYS_ON_SLEEP_PHONE_THRESH or \
+       np.ptp(self.pose_samples[:min(self.frames, self.window_size)], axis=0).max() > self.settings._ALWAYS_ON_SLEEP_POSE_RANGE:
+      self.frames = 0
+
+  def update_warning(self, enabled):
+    self.warning_cooldown = max(0, self.warning_cooldown - 1)
+    self.warning = enabled and self.warning_count < self.settings._ALWAYS_ON_SLEEP_MAX_WARNINGS and self.warning_cooldown == 0 and \
+                   self.frames >= int(self.settings._ALWAYS_ON_SLEEP_MIN_TIME / DT_DMON) + 1
+    if self.warning:
+      self.warning_count += 1
+      self.warning_cooldown = int(self.settings._ALWAYS_ON_SLEEP_ALERT_COOLDOWN / DT_DMON)
 
 # model output refers to center of undistorted+leveled image
 ref_undistorted_cam = DEVICE_CAMERAS[("tici", "ar0231")].cabin
@@ -131,6 +167,7 @@ class DriverMonitoring:
   def __init__(self, rhd_saved=False, settings=None, always_on=False):
     # init policy settings
     self.settings = settings if settings is not None else DRIVER_MONITOR_SETTINGS()
+    self.always_on_sleep_filter = AlwaysOnSleepFilter(self.settings)
 
     # init driver status
     wheelpos_filter_raw_priors = (self.settings._WHEELPOS_DATA_AVG, self.settings._WHEELPOS_DATA_VAR, 2)
@@ -138,6 +175,7 @@ class DriverMonitoring:
     self.pose = DriverPose(settings=self.settings)
     self.blink = DriverBlink()
     self.phone_prob = 0.
+    self.sleep_prob = 0.
 
     self.alert_level = AlertLevel.none
     self.always_on = always_on
@@ -159,6 +197,7 @@ class DriverMonitoring:
     self.step_change = 0.
     self.active_policy = MonitoringPolicy.vision
     self.driver_interacting = False
+    self.op_engaged_prev = False
     self.is_model_uncertain = False
     self.hi_stds = 0
     self.model_std_max = 0.
@@ -240,8 +279,13 @@ class DriverMonitoring:
     self.distracted_types['pose'] = bool((pitch_error > pitch_threshold) or (yaw_error > yaw_threshold))
     self.distracted_types['eye'] = bool((self.blink.left + self.blink.right)*0.5 > self.settings._BLINK_THRESHOLD)
     self.distracted_types['phone'] = bool(self.phone_prob > self.settings._PHONE_THRESH)
+    self.distracted_types['sleep'] = bool(self.sleep_prob > self.settings._SLEEP_THRESH)
 
   def _update_states(self, driver_state, cal_rpy, car_speed, op_engaged, lowspeed, demo_mode=False, steering_angle_deg=0.):
+    if op_engaged != self.op_engaged_prev:
+      self.always_on_sleep_filter.reset()
+    self.op_engaged_prev = op_engaged
+
     rhd_pred = driver_state.wheelOnRightProb
     # calibrates only when there's movement and either face detected
     if car_speed > self.settings._WHEELPOS_CALIB_MIN_SPEED and (driver_state.leftDriverData.faceProb > self.settings._FACE_THRESHOLD or
@@ -260,6 +304,7 @@ class DriverMonitoring:
     driver_data = driver_state.rightDriverData if self.wheel_on_right else driver_state.leftDriverData
     if not all(len(x) > 0 for x in (driver_data.faceOrientation, driver_data.facePosition,
                                     driver_data.faceOrientationStd, driver_data.facePositionStd)):
+      self.always_on_sleep_filter.reset()
       return
 
     self.face_detected = driver_data.faceProb > self.settings._FACE_THRESHOLD
@@ -277,6 +322,7 @@ class DriverMonitoring:
     self.blink.right = driver_data.rightBlinkProb * (driver_data.rightEyeProb > self.settings._EYE_THRESHOLD) \
                       * (driver_data.sunglassesProb < self.settings._SG_THRESHOLD)
     self.phone_prob = driver_data.phoneProb
+    self.sleep_prob = driver_data.sleepProb
 
     self._get_distracted_types()
     self.driver_distracted = any(self.distracted_types.values()) and driver_data.faceProb > self.settings._FACE_THRESHOLD and self.pose.low_std
@@ -302,12 +348,22 @@ class DriverMonitoring:
 
     self.is_model_uncertain = self.hi_stds >= self.settings._HI_STD_FALLBACK_TIME
     self._set_policy(MonitoringPolicy.vision if self.face_detected and not self.is_model_uncertain else MonitoringPolicy.wheeltouch)
-    if self.face_detected and not self.pose.low_std and not self.driver_distracted:
-      self.hi_stds += 1
-    elif self.face_detected and self.pose.low_std:
-      self.hi_stds = 0
+    if self.face_detected:
+      if self.pose.low_std:
+        self.hi_stds = 0
+        if not lowspeed:
+          self.always_on_sleep_filter.update(driver_data)
+        else:
+          self.always_on_sleep_filter.reset()
+      else:
+        if not self.driver_distracted:
+          self.hi_stds += 1
+        self.always_on_sleep_filter.reset()
+    else:
+      self.always_on_sleep_filter.reset()
 
   def _update_events(self, driver_engaged, op_engaged, lowspeed, wrong_gear):
+    self.always_on_sleep_filter.update_warning(self.active_policy == MonitoringPolicy.vision)
     self.alert_level = AlertLevel.none
     self.driver_interacting = driver_engaged
 
@@ -406,6 +462,7 @@ class DriverMonitoring:
     dm.visionPolicyState.distractedTypes.pose = self.distracted_types['pose']
     dm.visionPolicyState.distractedTypes.eye = self.distracted_types['eye']
     dm.visionPolicyState.distractedTypes.phone = self.distracted_types['phone']
+    dm.visionPolicyState.distractedTypes.sleep = self.distracted_types['sleep']
     dm.visionPolicyState.faceDetected = self.face_detected
     dm.visionPolicyState.pose.pitch = self.pose.pitch
     dm.visionPolicyState.pose.yaw = self.pose.yaw
@@ -417,6 +474,9 @@ class DriverMonitoring:
     dm.visionPolicyState.pose.uncertainty = self.model_std_max
     dm.visionPolicyState.wheeltouchFallbackPercent = to_percent(self.hi_stds / self.settings._HI_STD_FALLBACK_TIME)
     dm.visionPolicyState.uncertainOffroadAlertPercent = to_percent(self.dcam_uncertain_cnt / self.settings._DCAM_UNCERTAIN_ALERT_COUNT)
+    dm.visionPolicyState.alwaysOnSleep.warning = self.always_on_sleep_filter.warning
+    dm.visionPolicyState.alwaysOnSleep.validCount = self.always_on_sleep_filter.frames
+    dm.visionPolicyState.alwaysOnSleep.cooldownCount = self.always_on_sleep_filter.warning_cooldown
 
     dm.wheeltouchPolicyState.awarenessPercent = to_percent(self.last_wheeltouch_awareness if self.active_policy == MonitoringPolicy.vision else self.awareness)
     dm.wheeltouchPolicyState.awarenessStep = 0. if self.active_policy == MonitoringPolicy.vision else self.step_change

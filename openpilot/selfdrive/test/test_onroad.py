@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 
+import contextlib
 import math
 import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -11,7 +13,7 @@ import numpy as np
 from collections import Counter, defaultdict
 from pathlib import Path
 from openpilot.common.test import OpenpilotTestCase
-from openpilot.common.utils import tabulate
+from openpilot.common.utils import sudo_write, tabulate
 
 from openpilot.cereal import log
 import openpilot.cereal.messaging as messaging
@@ -19,9 +21,13 @@ from openpilot.cereal.services import SERVICE_LIST
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.timeout import Timeout
 from openpilot.common.params import Params
-from openpilot.selfdrive.selfdrived.events import EVENTS, ET
-from openpilot.selfdrive.test.helpers import set_params_enabled, release_only
+from openpilot.selfdrive.selfdrived.events import EVENTS, ET, Alert
+from openpilot.selfdrive.test.helpers import set_params_enabled, release_only, processes_context, log_collector
+from openpilot.common.hardware import HARDWARE
 from openpilot.common.hardware.hw import Paths
+from openpilot.common.mock import mock_messages
+from opendbc.car.car_helpers import get_demo_car_params
+from openpilot.selfdrive.modeld.helpers import chestnut_present, chestnut_compiled
 from openpilot.tools.lib.logreader import LogReader
 from openpilot.tools.lib.log_time_series import msgs_to_time_series
 
@@ -33,6 +39,7 @@ CPU usage budget
 """
 
 TEST_DURATION = 25
+DRIVE_DURATION = 60 * 60
 LOG_OFFSET = 8
 
 MAX_TOTAL_CPU = 350.  # total for all 8 cores
@@ -69,7 +76,8 @@ PROCS = {
   "openpilot.system.loggerd.deleter": 1.0,
   "./pandad": 40.0,
   "openpilot.system.qcomgpsd.qcomgpsd": 1.0,
-  "openpilot.common.hardware.comma.modem": 10.0,
+  "openpilot.system.ubloxd.ubloxd": 2.0,
+  "openpilot.system.ubloxd.pigeond": 5.0,
 }
 
 TIMINGS = {
@@ -117,6 +125,9 @@ class TestOnroad(OpenpilotTestCase):
       segs = filter(lambda x: os.path.exists(os.path.join(x, "rlog.zst")), Path(Paths.log_root()).iterdir())
       segs = sorted(segs, key=lambda x: x.stat().st_mtime)
       cls.lr = list(LogReader(os.path.join(segs[-1], "rlog.zst")))
+      cls.msgs = defaultdict(list)
+      for m in cls.lr:
+        cls.msgs[m.which()].append(m)
       cls.ts = msgs_to_time_series(cls.lr)
       return
 
@@ -157,19 +168,16 @@ class TestOnroad(OpenpilotTestCase):
           proc.kill()
 
     cls.lr = list(LogReader(os.path.join(str(segs[0]), "rlog.zst")))
-    st = time.monotonic()
+    cls.msgs = defaultdict(list)
+    for m in cls.lr:
+      cls.msgs[m.which()].append(m)
     cls.ts = msgs_to_time_series(cls.lr)
-    print("msgs to time series", time.monotonic() - st)
     log_path = segs[0]
 
     cls.log_sizes = {}
     for f in log_path.iterdir():
       assert f.is_file()
       cls.log_sizes[f] = f.stat().st_size / 1e6
-
-    cls.msgs = defaultdict(list)
-    for m in cls.lr:
-      cls.msgs[m.which()].append(m)
 
   def test_service_frequencies(self, subtests):
     for s, msgs in self.msgs.items():
@@ -243,11 +251,15 @@ class TestOnroad(OpenpilotTestCase):
           n = list(x.cmdline)[0]
           plogs_by_proc[n].append(x)
 
+    # only the procs that run on this device, e.g. the GPS daemon and uploader vary
+    all_procs = {p.name for p in self.msgs['managerState'][0].managerState.processes if p.shouldBeRunning}
+    procs = {k: v for k, v in PROCS.items() if re.split(r'[./]', k)[-1] in all_procs}
+
     cpu_ok = True
     dt = (self.msgs['procLog'][-1].logMonoTime - self.msgs['procLog'][0].logMonoTime) / 1e9
     header = ['process', 'usage', 'expected', 'max allowed', 'test result']
     rows = []
-    for proc_name, expected in PROCS.items():
+    for proc_name, expected in procs.items():
 
       error = ""
       usage = 0.
@@ -269,13 +281,12 @@ class TestOnroad(OpenpilotTestCase):
     print(tabulate(rows, header, tablefmt="simple_grid", stralign="center", numalign="center", floatfmt=".2f"))
 
     # Ensure there's no missing procs
-    all_procs = {p.name for p in self.msgs['managerState'][0].managerState.processes if p.shouldBeRunning}
     for p in all_procs:
       with subtests.test(proc=p):
         assert any(p in pp for pp in PROCS.keys()), f"Expected CPU usage missing for {p}"
 
     # total CPU check
-    procs_tot = sum([(max(x) if isinstance(x, tuple) else x) for x in PROCS.values()])
+    procs_tot = sum([(max(x) if isinstance(x, tuple) else x) for x in procs.values()])
     with subtests.test(name="total CPU"):
       assert procs_tot < MAX_TOTAL_CPU, "Total CPU budget exceeded"
     print("------------------------------------------------")
@@ -439,10 +450,12 @@ class TestOnroad(OpenpilotTestCase):
     assert passed
 
   @release_only
+  @unittest.skipIf(HARDWARE.get_device_type() == "mici", "mici has no startup alert")
   def test_startup(self):
     startup_alert = self.ts['selfdriveState']['alertText1'][0]
-    expected = EVENTS[log.OnroadEvent.EventName.startup][ET.PERMANENT].alert_text_1
-    assert startup_alert == expected, "wrong startup alert"
+    expected = EVENTS[log.OnroadEvent.EventName.startup][ET.PERMANENT]
+    assert isinstance(expected, Alert)
+    assert startup_alert == expected.alert_text_1, "wrong startup alert"
 
   def test_engagable(self):
     no_entries = Counter()
@@ -455,6 +468,93 @@ class TestOnroad(OpenpilotTestCase):
     eng = [m.selfdriveState.engageable for m in self.msgs['selfdriveState'][offset:]]
     assert all(eng), \
            f"Not engageable for whole segment:\n- selfdriveState.engageable: {Counter(eng)}\n- No entry events: {no_entries}"
+
+
+CHESTNUT_VBUS = "/sys/kernel/debug/regulator/smb2-vbus/enable"
+
+@contextlib.contextmanager
+def chestnut_models(services):
+  assert chestnut_present() and chestnut_compiled()
+  Params().put("CarParams", get_demo_car_params().to_bytes(), block=True)
+  sm = messaging.SubMaster(services)
+  pm = messaging.PubMaster(['deviceState'])
+  device_state = messaging.new_message('deviceState')
+  device_state.deviceState.deviceType = HARDWARE.get_device_type()
+  device_state_bytes = device_state.to_bytes()
+  with processes_context(['camerad', 'calibrationd', 'modeld', 'dmonitoringmodeld']) as procs:
+    with Timeout(60, "camera models didn't start"):
+      while not all(sm.seen.values()) or not sm.valid['modelV2']:
+        pm.send('deviceState', device_state_bytes)
+        sm.update(1000)
+    yield sm, procs
+
+@unittest.skip("small model forced")
+@unittest.skipUnless(HARDWARE.get_device_type() == "mici", "requires MICI")
+class TestChestnutOnroad(OpenpilotTestCase):
+  COMMA_HARDWARE_TEST = True
+
+  @mock_messages(['deviceMotion'])
+  def test_big_model(self, subtests):
+    services = ['narrowRoadCameraState', 'wideRoadCameraState', 'cabinCameraState', 'modelV2', 'driverStateV2']
+    with chestnut_models(services) as (sm, _):
+      # test big model and camera timings
+      with log_collector(services) as (logs, _):
+        time.sleep(TEST_DURATION)
+
+      # test small model fallback by cutting VBUS which simulates usb disconnect
+      try:
+        sudo_write("0", CHESTNUT_VBUS)
+        with Timeout(10, "modeld didn't fall back to the small model"):
+          while sm['modelV2'].big:
+            sm.update(1000)
+      finally:
+        sudo_write("1", CHESTNUT_VBUS)
+
+      # test small model keeps running
+      with log_collector(['modelV2']) as (small_model_logs, _):
+        time.sleep(3)
+
+      with Timeout(10, "chestnut did not enumerate"):
+        while not chestnut_present():
+          time.sleep(0.5)
+
+    msgs = {s: [m for m in logs if m.which() == s] for s in services}
+    for service, messages in msgs.items():
+      with subtests.test(service=service):
+        expected = TEST_DURATION * SERVICE_LIST[service].frequency
+        assert np.isclose(len(messages), expected, rtol=0.05, atol=2), f"{service}: expected {expected}, got {len(messages)}"
+        assert all(m.valid for m in messages)
+        frame_ids = [getattr(m, service).frameId for m in messages]
+        assert np.all(np.diff(frame_ids) > 0), f"{service}: repeated or reordered frames"
+
+    camera_frames = {m.narrowRoadCameraState.frameId for m in msgs['narrowRoadCameraState']}
+    model_frames = {m.modelV2.frameId for m in msgs['modelV2']}
+    assert len(camera_frames & model_frames) >= TEST_DURATION * SERVICE_LIST['modelV2'].frequency * 0.9
+    assert all(m.modelV2.big for m in msgs['modelV2']), "chestnut fell back to the small model"
+    assert all(np.isfinite(m.modelV2.position.x).all() for m in msgs['modelV2'])
+    assert Params().get("ChestnutActive") is False
+    expected = 3 * SERVICE_LIST['modelV2'].frequency
+    assert np.isclose(len(small_model_logs), expected, rtol=0.05, atol=2), f"small model: expected {expected}, got {len(small_model_logs)}"
+
+
+@unittest.skip("small model forced")
+@unittest.skipUnless(HARDWARE.get_device_type() == "mici", "requires MICI")
+class TestChestnutDrive(OpenpilotTestCase):
+  COMMA_HARDWARE_TEST = True
+
+  @mock_messages(['deviceMotion'])
+  def test_big_model_drive(self):
+    with chestnut_models(['modelV2']) as (sm, procs):
+      start = last = time.monotonic()
+      while (now := time.monotonic()) - start < DRIVE_DURATION:
+        sm.update(1000)
+        if sm.updated['modelV2']:
+          assert sm['modelV2'].big, f"chestnut fell back to the small model after {(now - start) / 60:.1f} minutes"
+          last = now
+        elif now - last > 1:
+          time.sleep(30)  # a crashed process only exits once apport has its core dump
+          exited = {p.name: p.proc.exitcode for p in procs if p.proc.exitcode is not None}
+          raise AssertionError(f"no modelV2 after {(now - start) / 60:.1f} minutes, exited: {exited}")
 
 
 if __name__ == "__main__":

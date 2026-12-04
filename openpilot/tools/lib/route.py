@@ -195,7 +195,7 @@ class Segment:
   def events(self):
     if not self._events:
       try:
-        resp = requests.get(f'{self.url}/events.json')
+        resp = requests.get(f'{self.url}/events.json', timeout=30)
         resp.raise_for_status()
         self._events = resp.json()
       except Exception as e:
@@ -206,7 +206,8 @@ class Segment:
 class RouteName:
   def __init__(self, name_str: str):
     self._name_str = name_str
-    delim = next(c for c in self._name_str if c in ("|", "/"))
+    pipe, slash = name_str.find("|"), name_str.find("/")
+    delim = "|" if slash == -1 or 0 <= pipe < slash else "/"
     self._dongle_id, self._time_str = self._name_str.split(delim)
 
     assert len(self._dongle_id) == 16, self._name_str
